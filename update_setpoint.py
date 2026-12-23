@@ -26,6 +26,7 @@ import re
 log = logging.getLogger(__name__)
 
 MAX_VICTRON_RAMP=400
+FORCE_CHARGE_BMS_TIMEOUT=60     # seconds without bms data until a forced charge is aborted
 
 # https://github.com/yvesf/ve-ctrl-tool
 
@@ -57,6 +58,8 @@ class SetPoint:
         self.counter=0
         self.avg100_sm_power=None
         self.avg10_sm_power=None
+        self.force_charge_soc=None      # target soc, None = no forced charge
+        self.force_charge_power=0
 
         ac_info=self.vebus.get_ac_info(phase=1)  # trigger first ac info
         if ac_info:
@@ -108,6 +111,33 @@ class SetPoint:
                 max_invert2=self.mppt_power - 160
 
         return max(max_invert2, 300)       # mindesten 300 Watt Leistung
+
+
+    def start_force_charge(self, soc, power):
+        """charge from grid with fixed power until the bms reports the target soc"""
+        soc=float(soc)
+        power=float(power)
+        if not 0 < soc <= 100 or not 0 < power < math.inf:
+            log.error(f"invalid force charge parameters: soc {soc}, power {power}")
+            return
+        self.force_charge_soc=min(soc, float(self.config['VICTRON']['MAX_SOC']))
+        self.force_charge_power=min(power, self.get_max_charge())
+        log.warning(f"start force charge to {self.force_charge_soc}% with {self.force_charge_power}W")
+
+    def stop_force_charge(self, reason):
+        if self.force_charge_soc is not None:
+            log.warning(f"stop force charge: {reason}")
+        self.force_charge_soc=None
+        self.force_charge_power=0
+
+    def is_force_charge_active(self):
+        if self.force_charge_soc is None:
+            return False
+        if not self.last_bms_soc_data or time.time()-self.last_bms_soc_data > FORCE_CHARGE_BMS_TIMEOUT:
+            self.stop_force_charge("no current bms data")
+        elif self.bms_soc >= self.force_charge_soc:
+            self.stop_force_charge(f"target soc reached ({self.bms_soc}%)")
+        return self.force_charge_soc is not None
 
 
     def set_mp2_setpoint(self, setpoint, standby=False):
@@ -210,7 +240,9 @@ class SetPoint:
         # p_factor=0.1+0.2*math.tanh(abs(target_delta/50))
         # self.mp2_power=int(self.mp2_power+(target_delta*p_factor))
 
-        if abs(self.mp2_power)>100:
+        if self.is_force_charge_active():
+            self.mp2_power=int(self.force_charge_power)     # ramp and max charge limits below still apply
+        elif abs(self.mp2_power)>100:
             self.mp2_power=int(self.mp2_power+(sm_power*0.3))
         else:
             self.mp2_power=int(self.mp2_power+(self.avg10_sm_power*0.1))
@@ -611,6 +643,10 @@ class SetPoint:
         elif cmd == 'switch_on':
             log.info("fetch switch_on")
             self.vebus.set_switch(switch_state=3)
+        elif cmd == 'force_charge':
+            self.start_force_charge(data['soc'], data['power'])
+        elif cmd == 'force_charge_stop':
+            self.stop_force_charge("stopped by command")
         # elif cmd == 'ignore_ac_input':
         #     log.info("fetch ignore_ac_input")
         #     self.vebus.write_ram_var(vebus_constants.RAM_IDS['IgnoreACInputState'], 1)
